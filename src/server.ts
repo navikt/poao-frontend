@@ -7,7 +7,7 @@ import { gcsRoute } from './route/gcs-route.js';
 import { helmetMiddleware } from './middleware/helmet-middleware.js';
 import { redirectRoute } from './route/redirect-route.js';
 import { createAppConfig, logAppConfig } from './config/app-config-resolver.js';
-import { fallbackRoute } from './route/fallback-route.js';
+import { fallbackRoute, indexHtmlRoute } from './route/fallback-route.js';
 import { pingRoute } from './route/ping-route.js';
 import { errorHandlerMiddleware } from './middleware/error-handler-middleware.js';
 import { frontendEnvRoute } from './route/frontend-env-route.js';
@@ -108,11 +108,9 @@ async function startServer() {
 			enableModiaContextUpdater: base.enableModiaContextUpdater,
 		}, dekorator));
 	} else {
-		// For at det skal funke å injecte-dekoratøren på / og /index.html må det inn i en handler og ikke bare
-		// via express.static, fant ikke noen god måte å fange opp hvilken fil som
 		if (dekorator) {
-			app.use(routeUrl("/"), fallbackRoute(base, dekorator))
-			app.use(routeUrl("/index.html"), fallbackRoute(base, dekorator))
+			// Bare inngangssidene rendres med dekorator her; øvrige filer går til express.static.
+			app.get([routeUrl('/'), routeUrl('/index.html')], indexHtmlRoute(base, dekorator));
 		}
 		app.use(base.contextPath, express.static(base.serveFromPath, { cacheControl: false }));
 		app.get(routeUrl('/*'), fallbackRoute(base, dekorator));
