@@ -20,33 +20,32 @@ export const logCorsConfig = (config: CorsConfig): void => {
   );
 };
 
+/**
+ * Lager CORS-konfigurasjon med standardverdier for manglende felter.
+ * Bruker ?? slik at bare null og undefined erstattes, mens false og 0 beholdes.
+ */
 export const resolveCorsConfig = (
   corsJsonConfig: JsonConfig.CorsConfig | undefined
 ): CorsConfig => {
-  const config: Partial<CorsConfig> = {
+  const config: CorsConfig = {
     origin: corsJsonConfig?.origin,
-    credentials: corsJsonConfig?.credentials,
-    maxAge: corsJsonConfig?.maxAge,
-    allowedHeaders: corsJsonConfig?.allowedHeaders,
+    credentials: corsJsonConfig?.credentials ?? DEFAULT_CORS_CREDENTIALS,
+    maxAge: corsJsonConfig?.maxAge ?? DEFAULT_CORS_MAX_AGE,
+    allowedHeaders: corsJsonConfig?.allowedHeaders ?? DEFAULT_CORS_ALLOWED_HEADERS,
   };
-
-  if (config.maxAge == null) {
-    config.maxAge = DEFAULT_CORS_MAX_AGE;
-  }
-
-  if (config.credentials == null) {
-    config.credentials = DEFAULT_CORS_CREDENTIALS;
-  }
-
-  if (config.allowedHeaders == null) {
-    config.allowedHeaders = DEFAULT_CORS_ALLOWED_HEADERS;
-  }
 
   return validateConfig(config);
 };
 
-const validateConfig = (config: Partial<CorsConfig>): CorsConfig => {
-  assert(config.credentials, `CORS 'credentials' is missing`);
-  assert(config.maxAge, `CORS 'maxAge' is missing`);
-  return config as CorsConfig;
+/**
+ * Validerer JSON-verdier som TypeScript-typene ikke kontrollerer ved runtime.
+ * Krever boolske credentials og et endelig tall for maxAge.
+ */
+const validateConfig = (config: CorsConfig): CorsConfig => {
+  assert(typeof config.credentials === 'boolean', `CORS 'credentials' must be a boolean`);
+  assert(
+    typeof config.maxAge === 'number' && Number.isFinite(config.maxAge),
+    `CORS 'maxAge' must be a finite number`
+  );
+  return config;
 };

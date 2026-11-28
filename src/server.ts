@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import express from 'express';
 import corsMiddleware from 'cors';
 import compression from 'compression';
@@ -7,7 +7,7 @@ import { gcsRoute } from './route/gcs-route.js';
 import { helmetMiddleware } from './middleware/helmet-middleware.js';
 import { redirectRoute } from './route/redirect-route.js';
 import { createAppConfig, logAppConfig } from './config/app-config-resolver.js';
-import { fallbackRoute } from './route/fallback-route.js';
+import { fallbackRoute, indexHtmlRoute } from './route/fallback-route.js';
 import { pingRoute } from './route/ping-route.js';
 import { errorHandlerMiddleware } from './middleware/error-handler-middleware.js';
 import { frontendEnvRoute } from './route/frontend-env-route.js';
@@ -15,12 +15,15 @@ import { oboMiddleware } from './middleware/obo-middleware.js';
 import { authInfoRoute } from './route/auth-info-route.js';
 import { proxyMiddleware } from './middleware/proxy-middleware.js';
 import { tracingMiddleware } from "./middleware/tracingMiddleware.js";
-import { createTokenStore } from "./utils/auth/tokenStore/token-store.js";
+import { createTokenStore, type OboTokenStore } from "./utils/auth/tokenStore/token-store.js";
 import {routeUrl as joinWithContextPath } from "./utils/utils.js";
 
 EventEmitter.defaultMaxListeners = 30;
 const app: express.Application = express();
 registerProcessLogging();
+
+// Behold lageret under oppstart slik at en avbrutt oppstart kan lukke forbindelsen.
+let startupTokenStore: OboTokenStore | undefined;
 
 async function startServer() {
 	logger.info('Starting poao-frontend');
@@ -56,7 +59,6 @@ async function startServer() {
 
 	app.use(tracingMiddleware)
 	app.use(helmetMiddleware(appConfig.header));
-	app.use(errorHandlerMiddleware());
 
 	if (base.enableFrontendEnv) {
 		app.get(routeUrl('/env.js'), frontendEnvRoute());
@@ -66,7 +68,9 @@ async function startServer() {
 		app.get(routeUrl(redirect.fromPath), redirectRoute({
 			fromPath: redirect.fromPath,
 			to: redirect.toUrl,
-			preserveContextPath: redirect.preserveFromPath
+			preserveContextPath: redirect.preserveFromPath,
+			// Redirect-handleren trenger context path for å fjerne hele kildeprefikset ved wildcard-matching.
+			contextPath: base.contextPath
 		}));
 	});
 
@@ -74,20 +78,30 @@ async function startServer() {
 		app.get(routeUrl('/auth/info'), authInfoRoute(auth.loginProviderType));
 
 		if (proxy.proxies.length > 0) {
-			const oboTokenStore = createTokenStore(auth.valkeyConfig);
+			let oboTokenStore: OboTokenStore | undefined;
 			proxy.proxies.forEach(proxy => {
 				const proxyFrom = routeUrl(proxy.fromPath);
-				app.use(
-					proxyFrom,
-					oboMiddleware({ authConfig: auth, proxy, oboTokenStore }),
-					proxyMiddleware(proxyFrom, proxy)
-				);
+				if (proxy.toApp) {
+					// Del ett tokenlager mellom OBO-proxyene, uten å opprette det for øvrige proxyer.
+					oboTokenStore ??= createTokenStore(auth.valkeyConfig);
+					startupTokenStore = oboTokenStore;
+					app.use(
+						proxyFrom,
+						oboMiddleware({ authConfig: auth, proxy, oboTokenStore }),
+						proxyMiddleware(proxyFrom, proxy)
+					);
+				} else {
+					app.use(proxyFrom, proxyMiddleware(proxyFrom, proxy));
+				}
 			});
-			process.on('SIGTERM', async () => {
-				logger.info('SIGTERM signal received: closing Valkey connection');
-				await oboTokenStore.close();
-				logger.info('Valkey connection closed');
-			});
+			if (oboTokenStore) {
+				const tokenStore = oboTokenStore;
+				process.on('SIGTERM', async () => {
+					logger.info('SIGTERM signal received: closing Valkey connection');
+					await tokenStore.close();
+					logger.info('Valkey connection closed');
+				});
+			}
 		}
 	} else {
 		proxy.proxies.forEach(proxy => {
@@ -108,17 +122,18 @@ async function startServer() {
 			enableModiaContextUpdater: base.enableModiaContextUpdater,
 		}, dekorator));
 	} else {
-		// For at det skal funke å injecte-dekoratøren på / og /index.html må det inn i en handler og ikke bare
-		// via express.static, fant ikke noen god måte å fange opp hvilken fil som
 		if (dekorator) {
-			app.use(routeUrl("/"), fallbackRoute(base, dekorator))
-			app.use(routeUrl("/index.html"), fallbackRoute(base, dekorator))
+			// Bare inngangssidene rendres med dekorator her; øvrige filer går til express.static.
+			app.get([routeUrl('/'), routeUrl('/index.html')], indexHtmlRoute(base, dekorator));
 		}
 		app.use(base.contextPath, express.static(base.serveFromPath, { cacheControl: false }));
 		app.get(routeUrl('/*'), fallbackRoute(base, dekorator));
 	}
 
-	const server = app.listen(base.port, () => logger.info('Server started successfully'));
+	// Express søker bare fremover i middleware-stakken når en rute feiler.
+	app.use(errorHandlerMiddleware());
+
+	const server = app.listen(base.port);
 
 	process.on('SIGTERM', () => {
 		logger.info('SIGTERM signal received: closing HTTP server');
@@ -127,9 +142,22 @@ async function startServer() {
 		});
 	});
 
+	await once(server, 'listening');
+	logger.info('Server started successfully');
+	startupTokenStore = undefined;
 }
 
 startServer()
-	.catch(err => {
+	.catch(async err => {
+		process.exitCode = 1;
 		logger.error('Failed to start server:', err);
+		const tokenStore = startupTokenStore;
+		startupTokenStore = undefined;
+		if (tokenStore) {
+			try {
+				await tokenStore.close();
+			} catch {
+				logger.error('Failed to close token store after startup failure');
+			}
+		}
 	});

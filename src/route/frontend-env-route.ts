@@ -15,14 +15,17 @@ export function frontendEnvRoute() {
 export function createEnvJsContent(publicEnvPrefix: string, env: ProcessEnv): string {
 	const publicEnvVars = getPrefixedEnvVars(publicEnvPrefix, env);
 
-	const envVarStr = publicEnvVars.map(envVar => {
-		const strippedKey = envVar.name.replace(publicEnvPrefix, '');
-		const safeValue = envVar.value.replace(new RegExp("'", 'g'), "\\'");
+	// map lager [navn uten prefiks, verdi]-par; Object.fromEntries samler parene til et objekt.
+	// Tupletypen [string, string] sikrer at hvert par inneholder akkurat et navn og en verdi.
+	const publicEnv = Object.fromEntries(publicEnvVars.map(({ name, value }): [string, string] => [
+		name.slice(publicEnvPrefix.length),
+		value
+	]));
+	const json = JSON.stringify(publicEnv);
 
-		return `${strippedKey}: '${safeValue}'`;
-	}).join(', ');
-
-	return `window.env = {${envVarStr}};`
+	// JSON.parse bevarer __proto__ som en egen egenskap, uten objektliteralens spesialbehandling.
+	// Den ytre serialiseringen beskytter JSON-teksten som en JavaScript-streng.
+	return `window.env = JSON.parse(${JSON.stringify(json)});`;
 }
 
 export function getPrefixedEnvVars(prefix: string, env: ProcessEnv): EnvVar[] {

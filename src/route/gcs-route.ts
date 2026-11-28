@@ -2,14 +2,13 @@ import { Request, Response } from 'express';
 import NodeCache from 'node-cache';
 import { Bucket, Storage } from '@google-cloud/storage';
 import { JSDOM } from 'jsdom'
+import { lookup } from 'mime-types';
+import { extname } from 'node:path';
 import { logger } from '../utils/logger.js';
 import {
-	getMimeType,
 	hoursToSeconds,
-	isRequestingFile,
 	joinUrlPath,
 	minutesToSeconds,
-	removeQueryParams,
 	stripPrefix
 } from '../utils/utils.js';
 import { FallbackStrategy } from '../config/base-config.js';
@@ -67,7 +66,8 @@ function sendContent(res: Response, bucketFilePath: string, content: Buffer) {
 		res.setHeader('Cache-Control', 'public, immutable, max-age=604800'); // 1 week expiration
 	}
 
-	res.contentType(getMimeType(bucketFilePath));
+	// Objektnøkkelen er et filnavn, ikke en URL. Et dekodet '?' skal ikke behandles som query.
+	res.contentType(lookup(extname(bucketFilePath)) || 'application/octet-stream');
 	res.send(content);
 }
 
@@ -92,6 +92,7 @@ function getFileFromCacheOrBucket(bucket: Bucket, bucketFilePath: string, dekora
                             updateCache(bucketFilePath, dekoratorInjectedHtml);
                             resolve(dekoratorInjectedHtml);
                         })
+                        .catch(reject)
                 } else {
                     updateCache(bucketFilePath, content);
                     resolve(content);
@@ -105,104 +106,143 @@ function defaultBucketFilePath(config: GcsRouterConfig): string {
 	return stripPrefix(joinUrlPath(config.bucketContextPath || '', 'index.html'), '/');
 }
 
+/**
+ * Lager objektnøkkelen fra en validert, dekodet og mount-relativ sti.
+ * Express har allerede fjernet application context path, så bare bucket-prefikset legges til.
+ */
 function createBucketFilePath(requestPath: string, config: GcsRouterConfig): string {
-	requestPath = removeQueryParams(requestPath);
-
-	const strippedPath = config.contextPath === '/'
-		? requestPath
-		: stripPrefix(requestPath, config.contextPath);
-
-	if (strippedPath === '' || strippedPath === '/') {
+	if (requestPath === '' || requestPath === '/') {
 		return defaultBucketFilePath(config);
 	}
 
-	let bucketFilePath = config.bucketContextPath
-		? joinUrlPath(config.bucketContextPath, strippedPath)
-		: strippedPath;
+	const bucketFilePath = config.bucketContextPath
+		? joinUrlPath(config.bucketContextPath, requestPath)
+		: requestPath;
 
-	// Bucket file paths cannot not start with /
+	// Objektnøkkelen skal være relativ til bucket-prefikset.
 	return stripPrefix(bucketFilePath, '/');
 }
 
 /**
- * Returnerer `true` når stien inneholder et rått eller prosentkodet `..`-segment.
- * Ugyldig prosentkoding gjør også stien ugyldig.
+ * Dekoder hvert URL-segment én gang og beholder de opprinnelige segmentgrensene.
+ * Returnerer undefined for '..', kodede skilletegn, backslash eller ugyldig prosentkoding.
  */
-function isInvalidRequestPath(requestPath: string): boolean {
-	return requestPath.split('/').some(segment => {
-		try {
-			return decodeURIComponent(segment) === '..';
-		} catch {
-			return true;
+function decodeRequestPath(requestPath: string): string | undefined {
+	try {
+		const segments = requestPath.split('/').map(segment => decodeURIComponent(segment));
+		if (segments.some(segment => segment === '..' || segment.includes('/') || segment.includes('\\'))) {
+			return undefined;
 		}
-	});
+		return segments.join('/');
+	} catch (error) {
+		if (error instanceof URIError) {
+			return undefined;
+		}
+		throw error;
+	}
+}
+
+/**
+ * Bare GCS-feil med numerisk kode 404 skal utløse fallback for manglende objekter.
+ * Feilmeldingen alene skiller ikke et manglende objekt fra en driftsfeil.
+ */
+function isMissingObject(error: unknown): boolean {
+	return typeof error === 'object' && error !== null && 'code' in error && error.code === 404;
+}
+
+/**
+ * GCS-status beskriver upstream-feilen, ikke en klientfeil mot frontend.
+ * Beholder numerisk kode for logging, men lar ikke status/statusCode styre HTTP-svaret.
+ */
+function createGcsDownloadError(error: unknown): Error {
+	const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'number'
+		? error.code
+		: undefined;
+	return Object.assign(new Error('GCS object download failed', { cause: error }), { code });
 }
 
 export function gcsRoute(config: GcsRouterConfig, dekoratorConfig: DekoratorConfig | undefined) {
 	const storage = new Storage();
 	const bucket = storage.bucket(config.bucketName);
 
-	return (req: Request, res: Response) => {
+	return async (req: Request, res: Response) => {
 		if (req.method !== 'GET') {
 			// We only serve resources so only GET is allowed
 			res.sendStatus(405); // Method not allowed
 			return;
 		}
 
-		if (isInvalidRequestPath(req.path)) {
+		const requestPath = decodeRequestPath(req.path);
+		if (requestPath === undefined) {
 			logger.warn('Rejected GCS request containing an invalid path segment');
 			res.sendStatus(400);
 			return;
 		}
 
-		const bucketFilePath = createBucketFilePath(req.path, config);
+		let bucketFilePath = createBucketFilePath(requestPath, config);
+		let fileContent: Buffer;
 
-		getFileFromCacheOrBucket(bucket, bucketFilePath, dekoratorConfig)
-			.then(fileContent => {
-                sendContent(res, bucketFilePath, fileContent);
-			})
-			.catch(async err => {
-				// If the user is requesting a file such as /path/to/img.png then we should always return 404 if the file does not exist
-				if (config.fallbackStrategy === FallbackStrategy.NONE || isRequestingFile(bucketFilePath)) {
-					logger.warn('Fant ikke fil med path: ' + bucketFilePath, err);
-					res.sendStatus(404);
-				} else if (config.fallbackStrategy === FallbackStrategy.REDIRECT_TO_ROOT) {
-					res.redirect(config.contextPath);
-				} else if (config.fallbackStrategy === FallbackStrategy.SERVE_INDEX_HTML) {
-					const defaultFilePath = defaultBucketFilePath(config);
+		try {
+			fileContent = await getFileFromCacheOrBucket(bucket, bucketFilePath, dekoratorConfig);
+		} catch (error) {
+			// Tilgangs-, nettverks- og tjenestefeil skal bli 500, ikke behandles som manglende innhold.
+			if (!isMissingObject(error)) {
+				throw createGcsDownloadError(error);
+			}
+			if (config.fallbackStrategy === FallbackStrategy.NONE || lookup(extname(bucketFilePath))) {
+				logger.warn('Requested GCS object was not found');
+				res.sendStatus(404);
+				return;
+			}
+			if (config.fallbackStrategy === FallbackStrategy.REDIRECT_TO_ROOT) {
+				res.redirect(config.contextPath);
+				return;
+			}
+			if (config.fallbackStrategy !== FallbackStrategy.SERVE_INDEX_HTML) {
+				throw new Error('Unsupported strategy ' + config.fallbackStrategy);
+			}
 
-					if (config.enableModiaContextUpdater) {
-						const fnr = getFnrFromPath(req)
-						if (fnr) {
-							const error = await setModiaContext(req, fnr, config.enableModiaContextUpdater)
-							if (error) {
-								logger.error({
-									message: "Failed to set modia context" + (error.message || ''),
-									callId: req.headers[CALL_ID],
-									consumerId: req.headers[CONSUMER_ID]
-								})
-								res.sendStatus(error.status)
-								return
-							}
-							const pathWithoutFnr = getPathWithoutFnr(req, fnr)
-							logger.info("Redirecting to path:" + pathWithoutFnr)
-							res.redirect(pathWithoutFnr);
-							return
-						}
+			if (config.enableModiaContextUpdater) {
+				const fnr = getFnrFromPath(req)
+				if (fnr) {
+					// Avvis utrygge redirectmål før vi endrer brukerens aktive Modia-kontekst.
+					// Utrygge mål peker til en annen origin (f.eks. '//example.invalid') eller har ugyldig prosentkoding.
+					// Innledende '//', backslash og kontrolltegn avvises også når tegnene er URL-kodet.
+					const pathWithoutFnr = getPathWithoutFnr(req, fnr)
+					if (pathWithoutFnr === undefined) {
+						logger.warn('Rejected unsafe Modia redirect target');
+						res.sendStatus(400);
+						return;
 					}
-
-					getFileFromCacheOrBucket(bucket, defaultFilePath, dekoratorConfig)
-						.then(content => {
-                            sendContent(res, defaultFilePath, content);
-                        })
-						.catch(() => {
-							logger.warn('Fant ikke default fil for FallbackStrategy.SERVE: ' + defaultFilePath);
-							res.sendStatus(404);
-						});
-				} else {
-					throw new Error('Unsupported strategy ' + config.fallbackStrategy);
+					const error = await setModiaContext(req, fnr, config.enableModiaContextUpdater)
+					if (error) {
+						logger.error({
+							message: "Failed to set modia context" + (error.message || ''),
+							callId: req.headers[CALL_ID],
+							consumerId: req.headers[CONSUMER_ID]
+						})
+						res.sendStatus(error.status)
+						return
+					}
+					logger.info("Redirecting after Modia context update")
+					res.redirect(pathWithoutFnr);
+					return
 				}
-			});
+			}
+
+			bucketFilePath = defaultBucketFilePath(config);
+			try {
+				fileContent = await getFileFromCacheOrBucket(bucket, bucketFilePath, dekoratorConfig);
+			} catch (error) {
+				if (!isMissingObject(error)) {
+					throw createGcsDownloadError(error);
+				}
+				logger.warn('GCS fallback index was not found');
+				res.sendStatus(404);
+				return;
+			}
+		}
+		sendContent(res, bucketFilePath, fileContent);
 	};
 }
 
