@@ -3,6 +3,9 @@ import { Request, Response } from 'express';
 import { gcsRoute } from './gcs-route.js';
 import { FallbackStrategy } from '../config/base-config.js';
 import { JsonConfig } from '../config/app-config-resolver.js';
+import express from 'express';
+import { once } from 'node:events';
+import { setModiaContext } from '../utils/modiacontextholder/setModiaContext.js';
 
 // Use vi.hoisted to properly hoist mock variables
 const { mockCacheGet, mockCacheSet, mockBucket } = vi.hoisted(() => {
@@ -86,6 +89,10 @@ vi.mock('../utils/logger.js', () => ({
     }
 }));
 
+vi.mock('../utils/modiacontextholder/setModiaContext.js', () => ({
+    setModiaContext: vi.fn()
+}));
+
 describe('gcsRoute', () => {
     let mockRes: Partial<Response>;
     let sendSpy: Mock;
@@ -163,6 +170,95 @@ describe('gcsRoute', () => {
             setHeader: setHeaderSpy,
             contentType: contentTypeSpy
         };
+    });
+
+    describe('Modia-redirect fra en mountet Express-rute', () => {
+        const testFnr = '12345678901';
+        const modiaConfig = { url: 'https://modia.invalid', scope: 'test-scope' };
+
+        async function requestMountedRoute(contextPath: string, requestPath: string) {
+            const app = express();
+            app.use(contextPath, gcsRoute({
+                ...baseConfig,
+                contextPath,
+                fallbackStrategy: FallbackStrategy.SERVE_INDEX_HTML,
+                enableModiaContextUpdater: modiaConfig
+            }, undefined));
+            const server = app.listen(0, '127.0.0.1');
+            try {
+                await once(server, 'listening');
+                const address = server.address();
+                if (!address || typeof address === 'string') {
+                    throw new Error('Testserveren mangler en TCP-port');
+                }
+                const response = await fetch(`http://127.0.0.1:${address.port}${requestPath}`, {
+                    redirect: 'manual',
+                    signal: AbortSignal.timeout(2000)
+                });
+                await response.text();
+                return response;
+            } finally {
+                await new Promise<void>((resolve, reject) => {
+                    server.close(error => error ? reject(error) : resolve());
+                });
+            }
+        }
+
+        beforeEach(() => {
+            vi.mocked(setModiaContext).mockReset().mockResolvedValue(undefined);
+            mockBucket._mockFileDownload.mockReset();
+            mockFileError();
+        });
+
+        it.each([
+            ['/', `/${testFnr}/next?tab=1`, '/next?tab=1'],
+            ['/app', `/app/${testFnr}/next?tab=1`, '/app/next?tab=1'],
+            ['/nested/app', `/nested/app/${testFnr}?tab=1`, '/nested/app/?tab=1'],
+            ['/app', `/app/${testFnr}/next%20page?next=%2Fa%3Fx%3D1%26y%3D2&q=a+b&q=%23section`, '/app/next%20page?next=%2Fa%3Fx%3D1%26y%3D2&q=a+b&q=%23section']
+        ])('beholder mount og query for %s ved %s', async (contextPath, requestPath, expectedLocation) => {
+            const response = await requestMountedRoute(contextPath, requestPath);
+
+            expect(response.status).toBe(302);
+            expect(response.headers.get('location')).toBe(expectedLocation);
+            expect(setModiaContext).toHaveBeenCalledTimes(1);
+            expect(setModiaContext).toHaveBeenCalledWith(expect.anything(), testFnr, modiaConfig);
+        });
+
+        it.each([
+            ['/', `/${testFnr}//example.invalid/landing`],
+            ['/app', `/app/${testFnr}//example.invalid/landing`],
+            ['/', `/${testFnr}/%2fexample.invalid/landing`],
+            ['/', `/${testFnr}/%5cexample.invalid/landing`]
+        ])('avviser utrygg redirect før kontekstoppdatering ved %s og %s', async (contextPath, requestPath) => {
+            const response = await requestMountedRoute(contextPath, requestPath);
+
+            expect(response.status).toBe(400);
+            expect(response.headers.get('location')).toBeNull();
+            expect(setModiaContext).not.toHaveBeenCalled();
+        });
+
+        it('lar et ugyldig FNR-segment følge vanlig index-fallback', async () => {
+            mockBucket._mockFileDownload.mockImplementationOnce((callback: (error: Error) => void) => {
+                callback(new Error('File not found'));
+            }).mockImplementationOnce((callback: (error: null, content: Buffer) => void) => {
+                callback(null, Buffer.from('<html lang="nb">index</html>'));
+            });
+
+            const response = await requestMountedRoute('/app', '/app/1234567890x/next');
+
+            expect(response.status).toBe(200);
+            expect(response.headers.get('location')).toBeNull();
+            expect(setModiaContext).not.toHaveBeenCalled();
+        });
+
+        it('videresender feilstatus uten redirect når kontekstoppdateringen feiler', async () => {
+            vi.mocked(setModiaContext).mockResolvedValue({ status: 502 });
+
+            const response = await requestMountedRoute('/app', `/app/${testFnr}/next`);
+
+            expect(response.status).toBe(502);
+            expect(response.headers.get('location')).toBeNull();
+        });
     });
 
     describe('Existing Features - Regression Tests', () => {
@@ -380,16 +476,21 @@ describe('gcsRoute', () => {
             chatbot: false
         };
 
+        async function serveBucketFile(
+            path: string,
+            content: Buffer,
+            config: JsonConfig.DekoratorConfig | undefined
+        ) {
+            mockFileSuccess(content);
+            const route = gcsRoute(baseConfig, config);
+            route(createMockRequest(path), mockRes as Response);
+            await waitForAsync();
+        }
+
         describe('index.html with dekorator config', () => {
             it('should inject dekorator into index.html when config is provided', async () => {
-                const mockReq = createMockRequest('/app/index.html');
                 const originalHtml = Buffer.from('<html lang="nb"><body>original</body></html>');
-                mockFileSuccess(originalHtml);
-
-                const route = gcsRoute(baseConfig, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await serveBucketFile('/app/index.html', originalHtml, dekoratorConfig);
 
                 expect(sendSpy).toHaveBeenCalled();
                 const sentBuffer = sendSpy.mock.calls[0][0];
@@ -398,14 +499,8 @@ describe('gcsRoute', () => {
             });
 
             it('should serve index.html without injection when dekorator config is not provided', async () => {
-                const mockReq = createMockRequest('/app/index.html');
                 const originalHtml = Buffer.from('<html lang="nb"><body>original</body></html>');
-                mockFileSuccess(originalHtml);
-
-                const route = gcsRoute(baseConfig, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await serveBucketFile('/app/index.html', originalHtml, undefined);
 
                 expect(sendSpy).toHaveBeenCalledWith(originalHtml);
             });
@@ -441,53 +536,29 @@ describe('gcsRoute', () => {
 
         describe('Non-index.html files should not be affected', () => {
             it('should not inject dekorator into JavaScript files', async () => {
-                const mockReq = createMockRequest('/app/main.js');
                 const jsContent = Buffer.from('console.log("test")');
-                mockFileSuccess(jsContent);
-
-                const route = gcsRoute(baseConfig, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await serveBucketFile('/app/main.js', jsContent, dekoratorConfig);
 
                 expect(sendSpy).toHaveBeenCalledWith(jsContent);
             });
 
             it('should not inject dekorator into CSS files', async () => {
-                const mockReq = createMockRequest('/app/styles.css');
                 const cssContent = Buffer.from('body { color: red; }');
-                mockFileSuccess(cssContent);
-
-                const route = gcsRoute(baseConfig, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await serveBucketFile('/app/styles.css', cssContent, dekoratorConfig);
 
                 expect(sendSpy).toHaveBeenCalledWith(cssContent);
             });
 
             it('should not inject dekorator into image files', async () => {
-                const mockReq = createMockRequest('/app/logo.png');
                 const imageContent = Buffer.from([0x89, 0x50, 0x4E, 0x47]); // PNG header
-                mockFileSuccess(imageContent);
-
-                const route = gcsRoute(baseConfig, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await serveBucketFile('/app/logo.png', imageContent, dekoratorConfig);
 
                 expect(sendSpy).toHaveBeenCalledWith(imageContent);
             });
 
             it('should not inject dekorator into JSON files', async () => {
-                const mockReq = createMockRequest('/app/manifest.json');
                 const jsonContent = Buffer.from('{"name": "app"}');
-                mockFileSuccess(jsonContent);
-
-                const route = gcsRoute(baseConfig, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await serveBucketFile('/app/manifest.json', jsonContent, dekoratorConfig);
 
                 expect(sendSpy).toHaveBeenCalledWith(jsonContent);
             });
@@ -497,14 +568,8 @@ describe('gcsRoute', () => {
             it('should fall back to original content if dekorator injection fails', async () => {
                 mockInjectDecoratorServerSideDocument.mockRejectedValueOnce(new Error('Injection failed'));
 
-                const mockReq = createMockRequest('/app/index.html');
                 const originalHtml = Buffer.from('<html lang="nb"><body>original</body></html>');
-                mockFileSuccess(originalHtml);
-
-                const route = gcsRoute(baseConfig, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await serveBucketFile('/app/index.html', originalHtml, dekoratorConfig);
 
                 expect(sendSpy).toHaveBeenCalledWith(originalHtml);
             });
@@ -512,14 +577,8 @@ describe('gcsRoute', () => {
 
         describe('Cache behavior with dekorator injection', () => {
             it('should update cache with decorator-injected HTML when dekorator config is provided', async () => {
-                const mockReq = createMockRequest('/app/index.html');
                 const originalHtml = Buffer.from('<html lang="nb"><body>original</body></html>');
-                mockFileSuccess(originalHtml);
-
-                const route = gcsRoute(baseConfig, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await serveBucketFile('/app/index.html', originalHtml, dekoratorConfig);
 
                 // Verify cache was set
                 expect(mockCacheSet).toHaveBeenCalled();
@@ -571,14 +630,8 @@ describe('gcsRoute', () => {
         describe('Different path types with decorator injection', () => {
             describe('WITH decorator config', () => {
                 it('should inject decorator for root path (empty after context)', async () => {
-                    const mockReq = createMockRequest('/app');
                     const originalHtml = Buffer.from('<html lang="nb"><body>root</body></html>');
-                    mockFileSuccess(originalHtml);
-
-                    const route = gcsRoute(baseConfig, dekoratorConfig);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await serveBucketFile('/app', originalHtml, dekoratorConfig);
 
                     expect(mockBucket.file).toHaveBeenCalledWith('index.html');
                     expect(sendSpy).toHaveBeenCalled();
@@ -587,14 +640,8 @@ describe('gcsRoute', () => {
                 });
 
                 it('should inject decorator for single slash path', async () => {
-                    const mockReq = createMockRequest('/app/');
                     const originalHtml = Buffer.from('<html lang="nb"><body>slash</body></html>');
-                    mockFileSuccess(originalHtml);
-
-                    const route = gcsRoute(baseConfig, dekoratorConfig);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await serveBucketFile('/app/', originalHtml, dekoratorConfig);
 
                     expect(mockBucket.file).toHaveBeenCalledWith('index.html');
                     expect(sendSpy).toHaveBeenCalled();
@@ -603,14 +650,8 @@ describe('gcsRoute', () => {
                 });
 
                 it('should inject decorator for explicit index.html path', async () => {
-                    const mockReq = createMockRequest('/app/index.html');
                     const originalHtml = Buffer.from('<html lang="nb"><body>explicit</body></html>');
-                    mockFileSuccess(originalHtml);
-
-                    const route = gcsRoute(baseConfig, dekoratorConfig);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await serveBucketFile('/app/index.html', originalHtml, dekoratorConfig);
 
                     expect(mockBucket.file).toHaveBeenCalledWith('index.html');
                     expect(sendSpy).toHaveBeenCalled();
@@ -680,14 +721,8 @@ describe('gcsRoute', () => {
 
             describe('WITHOUT decorator config', () => {
                 it('should serve original HTML for root path without injection', async () => {
-                    const mockReq = createMockRequest('/app');
                     const originalHtml = Buffer.from('<html lang="nb"><body>root-no-inject</body></html>');
-                    mockFileSuccess(originalHtml);
-
-                    const route = gcsRoute(baseConfig, undefined);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await serveBucketFile('/app', originalHtml, undefined);
 
                     expect(mockBucket.file).toHaveBeenCalledWith('index.html');
                     expect(sendSpy).toHaveBeenCalledWith(originalHtml);
@@ -695,14 +730,8 @@ describe('gcsRoute', () => {
                 });
 
                 it('should serve original HTML for single slash path without injection', async () => {
-                    const mockReq = createMockRequest('/app/');
                     const originalHtml = Buffer.from('<html lang="nb"><body>slash-no-inject</body></html>');
-                    mockFileSuccess(originalHtml);
-
-                    const route = gcsRoute(baseConfig, undefined);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await serveBucketFile('/app/', originalHtml, undefined);
 
                     expect(mockBucket.file).toHaveBeenCalledWith('index.html');
                     expect(sendSpy).toHaveBeenCalledWith(originalHtml);
@@ -710,14 +739,8 @@ describe('gcsRoute', () => {
                 });
 
                 it('should serve original HTML for explicit index.html path without injection', async () => {
-                    const mockReq = createMockRequest('/app/index.html');
                     const originalHtml = Buffer.from('<html lang="nb"><body>explicit-no-inject</body></html>');
-                    mockFileSuccess(originalHtml);
-
-                    const route = gcsRoute(baseConfig, undefined);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await serveBucketFile('/app/index.html', originalHtml, undefined);
 
                     expect(mockBucket.file).toHaveBeenCalledWith('index.html');
                     expect(sendSpy).toHaveBeenCalledWith(originalHtml);
