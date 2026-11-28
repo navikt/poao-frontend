@@ -15,7 +15,7 @@ import { oboMiddleware } from './middleware/obo-middleware.js';
 import { authInfoRoute } from './route/auth-info-route.js';
 import { proxyMiddleware } from './middleware/proxy-middleware.js';
 import { tracingMiddleware } from "./middleware/tracingMiddleware.js";
-import { createTokenStore } from "./utils/auth/tokenStore/token-store.js";
+import { createTokenStore, type OboTokenStore } from "./utils/auth/tokenStore/token-store.js";
 import {routeUrl as joinWithContextPath } from "./utils/utils.js";
 
 EventEmitter.defaultMaxListeners = 30;
@@ -74,20 +74,29 @@ async function startServer() {
 		app.get(routeUrl('/auth/info'), authInfoRoute(auth.loginProviderType));
 
 		if (proxy.proxies.length > 0) {
-			const oboTokenStore = createTokenStore(auth.valkeyConfig);
+			let oboTokenStore: OboTokenStore | undefined;
 			proxy.proxies.forEach(proxy => {
 				const proxyFrom = routeUrl(proxy.fromPath);
-				app.use(
-					proxyFrom,
-					oboMiddleware({ authConfig: auth, proxy, oboTokenStore }),
-					proxyMiddleware(proxyFrom, proxy)
-				);
+				if (proxy.toApp) {
+					// Del ett tokenlager mellom OBO-proxyene, uten å opprette det for øvrige proxyer.
+					oboTokenStore ??= createTokenStore(auth.valkeyConfig);
+					app.use(
+						proxyFrom,
+						oboMiddleware({ authConfig: auth, proxy, oboTokenStore }),
+						proxyMiddleware(proxyFrom, proxy)
+					);
+				} else {
+					app.use(proxyFrom, proxyMiddleware(proxyFrom, proxy));
+				}
 			});
-			process.on('SIGTERM', async () => {
-				logger.info('SIGTERM signal received: closing Valkey connection');
-				await oboTokenStore.close();
-				logger.info('Valkey connection closed');
-			});
+			if (oboTokenStore) {
+				const tokenStore = oboTokenStore;
+				process.on('SIGTERM', async () => {
+					logger.info('SIGTERM signal received: closing Valkey connection');
+					await tokenStore.close();
+					logger.info('Valkey connection closed');
+				});
+			}
 		}
 	} else {
 		proxy.proxies.forEach(proxy => {
