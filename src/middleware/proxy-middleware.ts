@@ -8,8 +8,14 @@ import type { ClientRequest } from 'node:http';
 import { AUTHORIZATION_HEADER, WONDERWALL_ID_TOKEN_HEADER } from '../utils/auth/auth-token-utils.js';
 
 /**
- * Oppretter en proxy til konfigurert backend.
+ * Oppretter middleware som videresender forespørsler til konfigurert backend.
  * Uten toApp fjernes tilgangs- og ID-token fra utgående HTTP- og upgrade-forespørsler.
+ * Ved proxy-feil logges sporingsinformasjon og klienten får 502 uten interne feildetaljer.
+ * Startede HTTP-svar og rå sockets lukkes i stedet for å få et nytt feilsvar.
+ *
+ * @param proxyContextPath Monteringsstien i Express, inkludert applikasjonens context path.
+ * Legges til backend-URL-en når preserveFromPath er aktivert.
+ * @param proxy Mål-URL og innstillinger for videresending.
  */
 export const proxyMiddleware = (proxyContextPath: string, proxy: Proxy): RequestHandler => {
 	const removeTokensWithoutApp = (request: ClientRequest): void => {
@@ -27,13 +33,25 @@ export const proxyMiddleware = (proxyContextPath: string, proxy: Proxy): Request
 		on: {
 			proxyReqWs: removeTokensWithoutApp,
 			error: (error, _request, _response) => {
+				// Upgrade-forespørsler mangler Express-path. Fjern query fra URL-en før logging.
+				const requestPath = _request.path ?? _request.url?.split('?')[0] ?? '';
 				logger.error({
-					path: normalizePathParams(_request.path?.replace(/\d{11}/g, '<fnr>')),
+					path: normalizePathParams(requestPath.replace(/\d{11}/g, '<fnr>')),
 					stack_trace: error.stack,
 					message: `onError, error=${error.message}`,
 					callId: _request.headers[CALL_ID],
 					consumerId: _request.headers[CONSUMER_ID]
 				});
+
+				// writeHead setter HTTP-status og headere. Metoden finnes på HTTP-svar, men ikke på rå sockets.
+				// En socket eller et svar der headerne allerede er sendt, må lukkes uten et nytt feilsvar.
+				if (!('writeHead' in _response) || _response.headersSent) {
+					_response.destroy();
+				} else {
+					// Egen feilhandler erstatter standardhandleren, så vi må avslutte svaret selv.
+					_response.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+					_response.end('Bad Gateway');
+				}
 			}
 		}
 	});
