@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import express from 'express';
 import corsMiddleware from 'cors';
 import compression from 'compression';
@@ -15,12 +15,15 @@ import { oboMiddleware } from './middleware/obo-middleware.js';
 import { authInfoRoute } from './route/auth-info-route.js';
 import { proxyMiddleware } from './middleware/proxy-middleware.js';
 import { tracingMiddleware } from "./middleware/tracingMiddleware.js";
-import { createTokenStore } from "./utils/auth/tokenStore/token-store.js";
+import { createTokenStore, type OboTokenStore } from "./utils/auth/tokenStore/token-store.js";
 import {routeUrl as joinWithContextPath } from "./utils/utils.js";
 
 EventEmitter.defaultMaxListeners = 30;
 const app: express.Application = express();
 registerProcessLogging();
+
+// Behold lageret under oppstart slik at en avbrutt oppstart kan lukke forbindelsen.
+let startupTokenStore: OboTokenStore | undefined;
 
 async function startServer() {
 	logger.info('Starting poao-frontend');
@@ -75,6 +78,7 @@ async function startServer() {
 
 		if (proxy.proxies.length > 0) {
 			const oboTokenStore = createTokenStore(auth.valkeyConfig);
+			startupTokenStore = oboTokenStore;
 			proxy.proxies.forEach(proxy => {
 				const proxyFrom = routeUrl(proxy.fromPath);
 				app.use(
@@ -118,7 +122,7 @@ async function startServer() {
 		app.get(routeUrl('/*'), fallbackRoute(base, dekorator));
 	}
 
-	const server = app.listen(base.port, () => logger.info('Server started successfully'));
+	const server = app.listen(base.port);
 
 	process.on('SIGTERM', () => {
 		logger.info('SIGTERM signal received: closing HTTP server');
@@ -127,9 +131,22 @@ async function startServer() {
 		});
 	});
 
+	await once(server, 'listening');
+	logger.info('Server started successfully');
+	startupTokenStore = undefined;
 }
 
 startServer()
-	.catch(err => {
+	.catch(async err => {
+		process.exitCode = 1;
 		logger.error('Failed to start server:', err);
+		const tokenStore = startupTokenStore;
+		startupTokenStore = undefined;
+		if (tokenStore) {
+			try {
+				await tokenStore.close();
+			} catch {
+				logger.error('Failed to close token store after startup failure');
+			}
+		}
 	});
