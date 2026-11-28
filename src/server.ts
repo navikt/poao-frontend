@@ -56,7 +56,6 @@ async function startServer() {
 
 	app.use(tracingMiddleware)
 	app.use(helmetMiddleware(appConfig.header));
-	app.use(errorHandlerMiddleware());
 
 	if (base.enableFrontendEnv) {
 		app.get(routeUrl('/env.js'), frontendEnvRoute());
@@ -126,6 +125,9 @@ async function startServer() {
 		app.use(base.contextPath, express.static(base.serveFromPath, { cacheControl: false }));
 		app.get(routeUrl('/*'), fallbackRoute(base, dekorator));
 	}
+
+	// Express søker bare fremover i middleware-stakken når en rute feiler.
+	app.use(errorHandlerMiddleware());
 
 	const server = app.listen(base.port, () => logger.info('Server started successfully'));
 
