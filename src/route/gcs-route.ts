@@ -2,14 +2,13 @@ import { Request, Response } from 'express';
 import NodeCache from 'node-cache';
 import { Bucket, Storage } from '@google-cloud/storage';
 import { JSDOM } from 'jsdom'
+import { lookup } from 'mime-types';
+import { extname } from 'node:path';
 import { logger } from '../utils/logger.js';
 import {
-	getMimeType,
 	hoursToSeconds,
-	isRequestingFile,
 	joinUrlPath,
 	minutesToSeconds,
-	removeQueryParams,
 	stripPrefix
 } from '../utils/utils.js';
 import { FallbackStrategy } from '../config/base-config.js';
@@ -67,7 +66,8 @@ function sendContent(res: Response, bucketFilePath: string, content: Buffer) {
 		res.setHeader('Cache-Control', 'public, immutable, max-age=604800'); // 1 week expiration
 	}
 
-	res.contentType(getMimeType(bucketFilePath));
+	// Objektnøkkelen er et filnavn, ikke en URL. Et dekodet '?' skal ikke behandles som query.
+	res.contentType(lookup(extname(bucketFilePath)) || 'application/octet-stream');
 	res.send(content);
 }
 
@@ -106,37 +106,40 @@ function defaultBucketFilePath(config: GcsRouterConfig): string {
 	return stripPrefix(joinUrlPath(config.bucketContextPath || '', 'index.html'), '/');
 }
 
+/**
+ * Lager objektnøkkelen fra en validert, dekodet og mount-relativ sti.
+ * Express har allerede fjernet application context path, så bare bucket-prefikset legges til.
+ */
 function createBucketFilePath(requestPath: string, config: GcsRouterConfig): string {
-	requestPath = removeQueryParams(requestPath);
-
-	const strippedPath = config.contextPath === '/'
-		? requestPath
-		: stripPrefix(requestPath, config.contextPath);
-
-	if (strippedPath === '' || strippedPath === '/') {
+	if (requestPath === '' || requestPath === '/') {
 		return defaultBucketFilePath(config);
 	}
 
-	let bucketFilePath = config.bucketContextPath
-		? joinUrlPath(config.bucketContextPath, strippedPath)
-		: strippedPath;
+	const bucketFilePath = config.bucketContextPath
+		? joinUrlPath(config.bucketContextPath, requestPath)
+		: requestPath;
 
-	// Bucket file paths cannot not start with /
+	// Objektnøkkelen skal være relativ til bucket-prefikset.
 	return stripPrefix(bucketFilePath, '/');
 }
 
 /**
- * Returnerer `true` når stien inneholder et rått eller prosentkodet `..`-segment.
- * Ugyldig prosentkoding gjør også stien ugyldig.
+ * Dekoder hvert URL-segment én gang og beholder de opprinnelige segmentgrensene.
+ * Returnerer undefined for '..', kodede skilletegn, backslash eller ugyldig prosentkoding.
  */
-function isInvalidRequestPath(requestPath: string): boolean {
-	return requestPath.split('/').some(segment => {
-		try {
-			return decodeURIComponent(segment) === '..';
-		} catch {
-			return true;
+function decodeRequestPath(requestPath: string): string | undefined {
+	try {
+		const segments = requestPath.split('/').map(segment => decodeURIComponent(segment));
+		if (segments.some(segment => segment === '..' || segment.includes('/') || segment.includes('\\'))) {
+			return undefined;
 		}
-	});
+		return segments.join('/');
+	} catch (error) {
+		if (error instanceof URIError) {
+			return undefined;
+		}
+		throw error;
+	}
 }
 
 /**
@@ -169,13 +172,14 @@ export function gcsRoute(config: GcsRouterConfig, dekoratorConfig: DekoratorConf
 			return;
 		}
 
-		if (isInvalidRequestPath(req.path)) {
+		const requestPath = decodeRequestPath(req.path);
+		if (requestPath === undefined) {
 			logger.warn('Rejected GCS request containing an invalid path segment');
 			res.sendStatus(400);
 			return;
 		}
 
-		let bucketFilePath = createBucketFilePath(req.path, config);
+		let bucketFilePath = createBucketFilePath(requestPath, config);
 		let fileContent: Buffer;
 
 		try {
@@ -185,7 +189,7 @@ export function gcsRoute(config: GcsRouterConfig, dekoratorConfig: DekoratorConf
 			if (!isMissingObject(error)) {
 				throw createGcsDownloadError(error);
 			}
-			if (config.fallbackStrategy === FallbackStrategy.NONE || isRequestingFile(bucketFilePath)) {
+			if (config.fallbackStrategy === FallbackStrategy.NONE || lookup(extname(bucketFilePath))) {
 				logger.warn('Requested GCS object was not found');
 				res.sendStatus(404);
 				return;
