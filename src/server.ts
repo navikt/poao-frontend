@@ -66,7 +66,9 @@ async function startServer() {
 		app.get(routeUrl(redirect.fromPath), redirectRoute({
 			fromPath: redirect.fromPath,
 			to: redirect.toUrl,
-			preserveContextPath: redirect.preserveFromPath
+			preserveContextPath: redirect.preserveFromPath,
+			// Redirect-handleren trenger context path for å fjerne hele kildeprefikset ved wildcard-matching.
+			contextPath: base.contextPath
 		}));
 	});
 
