@@ -174,6 +174,15 @@ export function gcsRoute(config: GcsRouterConfig, dekoratorConfig: DekoratorConf
 					if (config.enableModiaContextUpdater) {
 						const fnr = getFnrFromPath(req)
 						if (fnr) {
+							// Avvis utrygge redirectmål før vi endrer brukerens aktive Modia-kontekst.
+							// Utrygge mål peker til en annen origin (f.eks. '//example.invalid') eller har ugyldig prosentkoding.
+							// Innledende '//', backslash og kontrolltegn avvises også når tegnene er URL-kodet.
+							const pathWithoutFnr = getPathWithoutFnr(req, fnr)
+							if (pathWithoutFnr === undefined) {
+								logger.warn('Rejected unsafe Modia redirect target');
+								res.sendStatus(400);
+								return;
+							}
 							const error = await setModiaContext(req, fnr, config.enableModiaContextUpdater)
 							if (error) {
 								logger.error({
@@ -184,8 +193,7 @@ export function gcsRoute(config: GcsRouterConfig, dekoratorConfig: DekoratorConf
 								res.sendStatus(error.status)
 								return
 							}
-							const pathWithoutFnr = getPathWithoutFnr(req, fnr)
-							logger.info("Redirecting to path:" + pathWithoutFnr)
+							logger.info("Redirecting after Modia context update")
 							res.redirect(pathWithoutFnr);
 							return
 						}
