@@ -1,5 +1,4 @@
 import { assert } from '../utils/assert.js';
-import { toNullableEnumValue } from '../utils/config-utils.js';
 import { logger } from '../utils/logger.js';
 import { JsonConfig } from './app-config-resolver.js';
 
@@ -40,14 +39,22 @@ export const logAuthConfig = (config: AuthConfig | undefined): void => {
 	logger.info(`Auth config obo: oboProviderType=${oboProviderType}`);
 };
 
+/**
+ * Returnerer undefined bare hvis auth er utelatt.
+ * Oppgitt auth krever en gyldig loginProvider, ellers stoppes oppstarten.
+ */
 export const resolveAuthConfig = (authJsonConfig: JsonConfig.AuthConfig | undefined): AuthConfig | undefined => {
-	const loginProvider = toNullableEnumValue(LoginProviderType, authJsonConfig?.loginProvider);
-
-	if (!loginProvider) {
+	if (authJsonConfig === undefined) {
 		return undefined;
 	}
 
-    const valkeyConfig = resolveValkeyConfig(authJsonConfig?.tokenCacheConfig)
+	const loginProvider = authJsonConfig?.loginProvider;
+	// En konfigurasjonsfeil skal stoppe oppstarten, ikke deaktivere autentisering.
+	if (loginProvider !== LoginProviderType.ID_PORTEN && loginProvider !== LoginProviderType.AZURE_AD) {
+		throw new Error('Invalid auth configuration: loginProvider must be ID_PORTEN or AZURE_AD');
+	}
+
+    const valkeyConfig = resolveValkeyConfig(authJsonConfig.tokenCacheConfig)
 
     if (loginProvider === LoginProviderType.AZURE_AD) {
 		return {
@@ -55,15 +62,13 @@ export const resolveAuthConfig = (authJsonConfig: JsonConfig.AuthConfig | undefi
 			oboProviderType: OboProviderType.AZURE_AD,
 			valkeyConfig,
 		}
-	} else if (loginProvider === LoginProviderType.ID_PORTEN) {
-		return {
-			loginProviderType: LoginProviderType.ID_PORTEN,
-			oboProviderType: OboProviderType.TOKEN_X,
-			valkeyConfig
-		}
 	}
 
-	throw new Error('Unable to resolve auth config, login provider is missing');
+	return {
+		loginProviderType: LoginProviderType.ID_PORTEN,
+		oboProviderType: OboProviderType.TOKEN_X,
+		valkeyConfig
+	}
 };
 
 const resolveValkeyConfig = (valkeyConfig: JsonConfig.AuthConfig['tokenCacheConfig'] | undefined) => {

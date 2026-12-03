@@ -176,6 +176,10 @@ Eksempel:
 
 Konfigurering av funksjoner relatert til autentisering.
 
+Hvis `auth` er oppgitt, må `loginProvider` være `ID_PORTEN` eller `AZURE_AD`.
+Manglende, tomme eller ugyldige verdier stopper oppstarten. Dette gjelder også
+`auth: {}` og `auth: null`. For å kjøre uten dette auth-oppsettet må hele `auth`-feltet utelates.
+
 `loginProvider` kan enten settes til 'ID_PORTEN' eller 'AZURE_AD' basert på hvilken OIDC provider som brukes for å logge inn brukere.
 Hvis `loginProvider` er satt så vil tokens fra Wonderwall bli byttet til tokens som er scopet til en gitt applikasjon i proxy-endepunktene.
 
