@@ -1,15 +1,13 @@
 import { BaseConfig, FallbackStrategy } from '../config/base-config.js';
 import { isRequestingFile } from '../utils/utils.js';
 import { join } from 'path';
-import { Request, Response } from 'express';
+import { Request, Response, NextFunction } from 'express';
 import { injectDecoratorServerSide } from "@navikt/nav-dekoratoren-moduler/ssr/index.js";
 import { JsonConfig } from "../config/app-config-resolver.js";
 import DekoratorConfig = JsonConfig.DekoratorConfig;
-import { logger } from "../utils/logger.js";
-import { CALL_ID, CONSUMER_ID } from "../middleware/tracingMiddleware.js";
 
 export function fallbackRoute(baseConfig: BaseConfig, dekorator?: DekoratorConfig) {
-	return (req: Request, res: Response) => {
+	return (req: Request, res: Response, next: NextFunction) => {
 		// If the user is requesting a file such as /path/to/img.png then we should always return 404 if the file does not exist
 		if (baseConfig.fallbackStrategy === FallbackStrategy.NONE || isRequestingFile(req.path)) {
 			res.sendStatus(404);
@@ -28,11 +26,8 @@ export function fallbackRoute(baseConfig: BaseConfig, dekorator?: DekoratorConfi
 					.then((html) => {
 						res.send(html);
 					})
-					.catch((e) => logger.error({
-						message: e,
-						callId: req.headers[CALL_ID],
-						consumerId: req.headers[CONSUMER_ID]
-					}))
+					// Send feilen til Express-feilhandleren, ellers blir forespørselen stående uten svar.
+					.catch(next)
 			} else {
 				res.sendFile(join(baseConfig.serveFromPath, 'index.html'));
 			}

@@ -6,6 +6,8 @@ import { JsonConfig } from '../config/app-config-resolver.js';
 import express from 'express';
 import { once } from 'node:events';
 import { setModiaContext } from '../utils/modiacontextholder/setModiaContext.js';
+import { errorHandlerMiddleware } from '../middleware/error-handler-middleware.js';
+import { logger } from '../utils/logger.js';
 
 // Use vi.hoisted to properly hoist mock variables
 const { mockCacheGet, mockCacheSet, mockBucket } = vi.hoisted(() => {
@@ -125,8 +127,7 @@ describe('gcsRoute', () => {
         } as Request;
     };
 
-    // Helper to wait for async operations
-    const waitForAsync = () => new Promise(resolve => setTimeout(resolve, 50));
+    const fileNotFoundError = () => Object.assign(new Error('File not found'), { code: 404 });
 
     // Helper to mock file download success
     const mockFileSuccess = (content: Buffer) => {
@@ -136,7 +137,7 @@ describe('gcsRoute', () => {
     };
 
     // Helper to mock file download error
-    const mockFileError = (error: Error = new Error('File not found')) => {
+    const mockFileError = (error: Error = fileNotFoundError()) => {
         mockBucket._mockFileDownload.mockImplementation((callback: Function) => {
             setImmediate(() => callback(error));
         });
@@ -239,7 +240,7 @@ describe('gcsRoute', () => {
 
         it('lar et ugyldig FNR-segment følge vanlig index-fallback', async () => {
             mockBucket._mockFileDownload.mockImplementationOnce((callback: (error: Error) => void) => {
-                callback(new Error('File not found'));
+                callback(fileNotFoundError());
             }).mockImplementationOnce((callback: (error: null, content: Buffer) => void) => {
                 callback(null, Buffer.from('<html lang="nb">index</html>'));
             });
@@ -261,13 +262,126 @@ describe('gcsRoute', () => {
         });
     });
 
+    describe('GCS-feil gjennom Express-feilhandleren', () => {
+        async function requestGcs(path: string, fallbackStrategy: FallbackStrategy) {
+            const app = express();
+            app.use('/app', gcsRoute({ ...baseConfig, fallbackStrategy }, undefined));
+            app.use(errorHandlerMiddleware());
+            const server = app.listen(0, '127.0.0.1');
+            try {
+                await once(server, 'listening');
+                const address = server.address();
+                if (!address || typeof address === 'string') {
+                    throw new Error('Testserveren mangler en TCP-port');
+                }
+                const response = await fetch(`http://127.0.0.1:${address.port}/app${path}`, {
+                    redirect: 'manual',
+                    signal: AbortSignal.timeout(1000)
+                });
+                return {
+                    status: response.status,
+                    body: await response.text(),
+                    location: response.headers.get('location')
+                };
+            } finally {
+                await new Promise<void>((resolve, reject) => {
+                    server.close(error => error ? reject(error) : resolve());
+                });
+            }
+        }
+
+        beforeEach(() => {
+            mockBucket._mockFileDownload.mockReset();
+        });
+
+        it.each([
+            [403, FallbackStrategy.NONE],
+            [503, FallbackStrategy.NONE],
+            ['ECONNRESET', FallbackStrategy.NONE],
+            [403, FallbackStrategy.REDIRECT_TO_ROOT],
+            [503, FallbackStrategy.REDIRECT_TO_ROOT],
+            ['ECONNRESET', FallbackStrategy.REDIRECT_TO_ROOT],
+            [403, FallbackStrategy.SERVE_INDEX_HTML],
+            [503, FallbackStrategy.SERVE_INDEX_HTML],
+            ['ECONNRESET', FallbackStrategy.SERVE_INDEX_HTML]
+        ])('returnerer 500 for GCS-feil %s med fallback %s', async (code, fallbackStrategy) => {
+            mockFileError(Object.assign(new Error('sensitive-upstream-body'), { code, status: code, statusCode: code }));
+
+            const result = await requestGcs('/route', fallbackStrategy);
+
+            expect(result.status).toBe(500);
+            expect(result.body).toBe('Internal Server Error');
+            expect(result.location).toBeNull();
+            expect(mockBucket.file).toHaveBeenCalledTimes(1);
+            expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+                errorCode: typeof code === 'number' ? code : undefined
+            }));
+        });
+
+        it('behandler ikke feilmeldingen File not found som et bekreftet 404-svar', async () => {
+            mockFileError(new Error('File not found'));
+
+            const result = await requestGcs('/main.js', FallbackStrategy.SERVE_INDEX_HTML);
+
+            expect(result.status).toBe(500);
+            expect(result.body).toBe('Internal Server Error');
+        });
+
+        it.each([403, 503])('returnerer 500 når index-fallback feiler med GCS-status %s', async code => {
+            mockBucket._mockFileDownload
+                .mockImplementationOnce((callback: (error: Error) => void) => callback(fileNotFoundError()))
+                .mockImplementationOnce((callback: (error: Error) => void) => {
+                    callback(Object.assign(new Error('sensitive-upstream-body'), { code, status: code, statusCode: code }));
+                });
+
+            const result = await requestGcs('/route', FallbackStrategy.SERVE_INDEX_HTML);
+
+            expect(result.status).toBe(500);
+            expect(result.body).toBe('Internal Server Error');
+            expect(mockBucket.file).toHaveBeenCalledTimes(2);
+        });
+
+        it('returnerer fortsatt 404 for en manglende statisk fil', async () => {
+            mockFileError();
+
+            const result = await requestGcs('/main.js', FallbackStrategy.SERVE_INDEX_HTML);
+
+            expect(result.status).toBe(404);
+            expect(mockBucket.file).toHaveBeenCalledTimes(1);
+        });
+
+        it('serverer fortsatt index når bare den forespurte SPA-stien mangler', async () => {
+            const html = '<html lang="nb">index</html>';
+            mockBucket._mockFileDownload
+                .mockImplementationOnce((callback: (error: Error) => void) => callback(fileNotFoundError()))
+                .mockImplementationOnce((callback: (error: null, content: Buffer) => void) => {
+                    callback(null, Buffer.from(html));
+                });
+
+            const result = await requestGcs('/route', FallbackStrategy.SERVE_INDEX_HTML);
+
+            expect(result.status).toBe(200);
+            expect(result.body).toBe(html);
+            expect(mockBucket.file).toHaveBeenCalledTimes(2);
+        });
+
+        it('returnerer 404 når også index mangler', async () => {
+            mockFileError();
+
+            const result = await requestGcs('/route', FallbackStrategy.SERVE_INDEX_HTML);
+
+            expect(result.status).toBe(404);
+            expect(mockBucket.file).toHaveBeenCalledTimes(2);
+        });
+    });
+
     describe('Existing Features - Regression Tests', () => {
         describe('HTTP Method Handling', () => {
-            it('should reject non-GET requests with 405', () => {
+            it('should reject non-GET requests with 405', async () => {
                 const mockReq = createMockRequest({ method: 'POST', path: '/app/index.html' });
                 const route = gcsRoute(baseConfig, undefined);
 
-                route(mockReq, mockRes as Response);
+                await route(mockReq, mockRes as Response);
 
                 expect(sendStatusSpy).toHaveBeenCalledWith(405);
                 expect(mockBucket.file).not.toHaveBeenCalled();
@@ -278,9 +392,7 @@ describe('gcsRoute', () => {
                 mockFileSuccess(Buffer.from('test content'));
 
                 const route = gcsRoute(baseConfig, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
                 expect(mockBucket.file).toHaveBeenCalled();
             });
         });
@@ -292,9 +404,7 @@ describe('gcsRoute', () => {
                 mockFileSuccess(fileContent);
 
                 const route = gcsRoute(baseConfig, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(mockBucket.file).toHaveBeenCalledWith('index.html');
                 expect(contentTypeSpy).toHaveBeenCalled();
@@ -307,9 +417,7 @@ describe('gcsRoute', () => {
                 mockFileSuccess(fileContent);
 
                 const route = gcsRoute(baseConfig, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(setHeaderSpy).toHaveBeenCalledWith(
                     'Cache-Control',
@@ -323,9 +431,7 @@ describe('gcsRoute', () => {
                 mockFileSuccess(fileContent);
 
                 const route = gcsRoute(baseConfig, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(setHeaderSpy).not.toHaveBeenCalled();
             });
@@ -337,9 +443,7 @@ describe('gcsRoute', () => {
                 mockFileError();
 
                 const route = gcsRoute(baseConfig, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(sendStatusSpy).toHaveBeenCalledWith(404);
             });
@@ -354,9 +458,7 @@ describe('gcsRoute', () => {
                 };
 
                 const route = gcsRoute(config, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(sendStatusSpy).toHaveBeenCalledWith(404);
             });
@@ -373,9 +475,7 @@ describe('gcsRoute', () => {
                 };
 
                 const route = gcsRoute(config, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(redirectSpy).toHaveBeenCalledWith('/app');
             });
@@ -387,7 +487,7 @@ describe('gcsRoute', () => {
                     callCount++;
                     if (callCount === 1) {
                         // First call fails
-                        setImmediate(() => callback(new Error('File not found')));
+                        setImmediate(() => callback(fileNotFoundError()));
                     } else {
                         // Second call succeeds with index.html
                         setImmediate(() => callback(null, Buffer.from('<html lang="nb">index</html>')));
@@ -400,9 +500,7 @@ describe('gcsRoute', () => {
                 };
 
                 const route = gcsRoute(config, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(mockBucket.file).toHaveBeenCalledTimes(2);
                 expect(sendSpy).toHaveBeenCalled();
@@ -415,9 +513,7 @@ describe('gcsRoute', () => {
                 mockFileSuccess(Buffer.from('test'));
 
                 const route = gcsRoute(baseConfig, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(mockBucket.file).toHaveBeenCalledWith('index.html');
             });
@@ -432,9 +528,7 @@ describe('gcsRoute', () => {
                 };
 
                 const route = gcsRoute(config, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(mockBucket.file).toHaveBeenCalledWith('build/some/file.js');
             });
@@ -443,13 +537,13 @@ describe('gcsRoute', () => {
                 '/app/../secret.json',
                 '/app/%2e%2e/secret.json',
                 '/app/%ZZ/secret.json'
-            ])('should reject invalid path %s', requestPath => {
+            ])('should reject invalid path %s', async requestPath => {
                 const route = gcsRoute({
                     ...baseConfig,
                     bucketContextPath: 'build'
                 }, undefined);
 
-                route(createMockRequest(requestPath), mockRes as Response);
+                await route(createMockRequest(requestPath), mockRes as Response);
 
                 expect(sendStatusSpy).toHaveBeenCalledWith(400);
                 expect(mockBucket.file).not.toHaveBeenCalled();
@@ -460,9 +554,7 @@ describe('gcsRoute', () => {
                 mockFileSuccess(Buffer.from('test'));
 
                 const route = gcsRoute(baseConfig, undefined);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(mockBucket.file).toHaveBeenCalledWith('index.html');
             });
@@ -483,8 +575,7 @@ describe('gcsRoute', () => {
         ) {
             mockFileSuccess(content);
             const route = gcsRoute(baseConfig, config);
-            route(createMockRequest(path), mockRes as Response);
-            await waitForAsync();
+            await route(createMockRequest(path), mockRes as Response);
         }
 
         describe('index.html with dekorator config', () => {
@@ -511,7 +602,7 @@ describe('gcsRoute', () => {
                 mockBucket._mockFileDownload.mockImplementation((callback: Function) => {
                     callCount++;
                     if (callCount === 1) {
-                        setImmediate(() => callback(new Error('File not found')));
+                        setImmediate(() => callback(fileNotFoundError()));
                     } else {
                         setImmediate(() => callback(null, Buffer.from('<html lang="nb"><body>index</body></html>')));
                     }
@@ -523,9 +614,7 @@ describe('gcsRoute', () => {
                 };
 
                 const route = gcsRoute(config, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 expect(sendSpy).toHaveBeenCalled();
                 const sentBuffer = sendSpy.mock.calls[0][0];
@@ -609,9 +698,7 @@ describe('gcsRoute', () => {
                 mockCacheGet.mockReturnValue(cachedInjectedHtml);
 
                 const route = gcsRoute(baseConfig, dekoratorConfig);
-                route(mockReq, mockRes as Response);
-
-                await waitForAsync();
+                await route(mockReq, mockRes as Response);
 
                 // Bucket should not be called since content is cached
                 expect(mockBucket.file).not.toHaveBeenCalled();
@@ -666,7 +753,7 @@ describe('gcsRoute', () => {
                         callCount++;
                         if (callCount === 1) {
                             // First call for unknown/route fails
-                            setImmediate(() => callback(new Error('File not found')));
+                            setImmediate(() => callback(fileNotFoundError()));
                         } else {
                             // Second call for index.html succeeds
                             setImmediate(() => callback(null, Buffer.from('<html lang="nb"><body>fallback</body></html>')));
@@ -679,9 +766,7 @@ describe('gcsRoute', () => {
                     };
 
                     const route = gcsRoute(config, dekoratorConfig);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await route(mockReq, mockRes as Response);
 
                     expect(mockBucket.file).toHaveBeenCalledTimes(2);
                     expect(mockBucket.file).toHaveBeenCalledWith('unknown/route');
@@ -697,7 +782,7 @@ describe('gcsRoute', () => {
                     mockBucket._mockFileDownload.mockImplementation((callback: Function) => {
                         callCount++;
                         if (callCount === 1) {
-                            setImmediate(() => callback(new Error('File not found')));
+                            setImmediate(() => callback(fileNotFoundError()));
                         } else {
                             setImmediate(() => callback(null, Buffer.from('<html lang="nb"><body>deep-fallback</body></html>')));
                         }
@@ -709,9 +794,7 @@ describe('gcsRoute', () => {
                     };
 
                     const route = gcsRoute(config, dekoratorConfig);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await route(mockReq, mockRes as Response);
 
                     expect(sendSpy).toHaveBeenCalled();
                     const sentContent = sendSpy.mock.calls[0][0].toString();
@@ -753,7 +836,7 @@ describe('gcsRoute', () => {
                     mockBucket._mockFileDownload.mockImplementation((callback: Function) => {
                         callCount++;
                         if (callCount === 1) {
-                            setImmediate(() => callback(new Error('File not found')));
+                            setImmediate(() => callback(fileNotFoundError()));
                         } else {
                             setImmediate(() => callback(null, Buffer.from('<html lang="nb"><body>fallback-no-inject</body></html>')));
                         }
@@ -765,9 +848,7 @@ describe('gcsRoute', () => {
                     };
 
                     const route = gcsRoute(config, undefined);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await route(mockReq, mockRes as Response);
 
                     expect(mockBucket.file).toHaveBeenCalledTimes(2);
                     expect(sendSpy).toHaveBeenCalled();
@@ -782,7 +863,7 @@ describe('gcsRoute', () => {
                     mockBucket._mockFileDownload.mockImplementation((callback: Function) => {
                         callCount++;
                         if (callCount === 1) {
-                            setImmediate(() => callback(new Error('File not found')));
+                            setImmediate(() => callback(fileNotFoundError()));
                         } else {
                             setImmediate(() => callback(null, Buffer.from('<html lang="nb"><body>deep-fallback-no-inject</body></html>')));
                         }
@@ -794,9 +875,7 @@ describe('gcsRoute', () => {
                     };
 
                     const route = gcsRoute(config, undefined);
-                    route(mockReq, mockRes as Response);
-
-                    await waitForAsync();
+                    await route(mockReq, mockRes as Response);
 
                     expect(sendSpy).toHaveBeenCalled();
                     const sentBuffer = sendSpy.mock.calls[0][0];
@@ -813,9 +892,7 @@ describe('gcsRoute', () => {
             mockFileError();
 
             const route = gcsRoute(baseConfig, undefined);
-            route(mockReq, mockRes as Response);
-
-            await waitForAsync();
+            await route(mockReq, mockRes as Response);
 
             expect(sendStatusSpy).toHaveBeenCalledWith(404);
         });
@@ -825,9 +902,7 @@ describe('gcsRoute', () => {
             mockFileSuccess(Buffer.from('test'));
 
             const route = gcsRoute(baseConfig, undefined);
-            route(mockReq, mockRes as Response);
-
-            await waitForAsync();
+            await route(mockReq, mockRes as Response);
 
             expect(mockBucket.file).toHaveBeenCalledWith('index.html');
         });
