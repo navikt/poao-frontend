@@ -1,6 +1,6 @@
 import {Request} from "express";
 import {AuthConfig, OboProviderType} from '../config/auth-config.js';
-import {Proxy} from '../config/proxy-config.js';
+import {Proxy, ProxyApp} from '../config/proxy-config.js';
 import {createAzureAdOnBehalfOfToken, createTokenXOnBehalfOfToken} from '../utils/auth/auth-client-utils.js';
 import {createAzureAdScope, createTokenXScope} from '../utils/auth/auth-config-utils.js';
 import {
@@ -22,10 +22,10 @@ interface ProxyOboMiddlewareParams {
 	proxy: Proxy;
 }
 
-function createAppScope(oboProviderType: OboProviderType, proxy: Proxy): string {
+function createAppScope(oboProviderType: OboProviderType, app: ProxyApp): string {
 	return oboProviderType == OboProviderType.TOKEN_X
-        ? createTokenXScope(proxy.toApp)
-        : createAzureAdScope(proxy.toApp);
+        ? createTokenXScope(app)
+        : createAzureAdScope(app);
 }
 
 async function getOrCreateOboToken(
@@ -98,9 +98,16 @@ export const setOBOTokenOnRequest = async (
 	return;
 }
 
+/**
+ * Validerer brukertokenet og bytter det til et token for mottaker-appen.
+ * Krever toApp. Proxyer uten mottaker-app skal registreres uten denne handleren.
+ */
 export function oboMiddleware(params: ProxyOboMiddlewareParams) {
 	const { authConfig, proxy, oboTokenStore } = params;
-	const scope = createAppScope(authConfig.oboProviderType, proxy)
+	if (!proxy.toApp) {
+		throw new Error('OBO middleware requires a configured toApp');
+	}
+	const scope = createAppScope(authConfig.oboProviderType, proxy.toApp)
     const tokenValidator = createTokenValidator(authConfig.loginProviderType);
 
     return asyncMiddleware(async (req, res, next) => {
