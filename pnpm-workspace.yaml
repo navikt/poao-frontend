@@ -1,0 +1,8 @@
+registry: https://registry.npmjs.org/
+registries:
+  https://npm.pkg.github.com/:
+    scopes: ["@navikt"]
+
+minimumReleaseAge: 10080
+overrides:
+  body-parser: 2.4.0
