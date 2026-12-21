@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "fs";
+import type { DecoratorParams } from "@navikt/nav-dekoratoren-moduler/ssr/index.js";
 
 import { AuthConfig, logAuthConfig, resolveAuthConfig } from "./auth-config.js";
 import { BaseConfig, logBaseConfig, resolveBaseConfig } from "./base-config.js";
@@ -115,7 +116,7 @@ export namespace JsonConfig {
     bucketContextPath?: string;
   }
 
-  export interface DekoratorConfig {
+  export interface DekoratorConfig extends Pick<DecoratorParams, "context" | "simpleFooter" | "shareScreen" | "level" | "logoutWarning"> {
     env: "prod" | "dev";
     simple: boolean;
     chatbot: boolean;

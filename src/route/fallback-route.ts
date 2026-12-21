@@ -15,13 +15,13 @@ export function fallbackRoute(baseConfig: BaseConfig, dekorator?: DekoratorConfi
 			res.redirect(baseConfig.contextPath);
 		} else if (baseConfig.fallbackStrategy === FallbackStrategy.SERVE_INDEX_HTML) {
 			if (dekorator) {
-				injectDecoratorServerSide({
-					env: dekorator.env,
+				// Bruk de samme dekoratørparameterne for lokal index.html som for GCS.
+				const { env, ...params } = dekorator;
+
+                injectDecoratorServerSide({
+					env,
 					filePath: join(baseConfig.serveFromPath, "index.html"),
-					params: {
-						simple: dekorator.simple,
-						chatbot: dekorator.chatbot
-					}
+					params
 				})
 					.then((html) => {
 						res.send(html);

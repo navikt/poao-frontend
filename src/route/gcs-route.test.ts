@@ -736,6 +736,39 @@ describe('gcsRoute', () => {
                 expect(sentContent).toContain('mocked-with-dekorator');
             });
 
+            it('videresender dekoratørparametere ved henting fra GCS', async () => {
+                // Arrange
+                const config: JsonConfig.DekoratorConfig = {
+                    env: 'dev',
+                    simple: false,
+                    chatbot: true,
+                    context: 'samarbeidspartner',
+                    simpleFooter: true,
+                    shareScreen: false,
+                    level: 'Level4',
+                    logoutWarning: true
+                };
+                const originalHtml = Buffer.from('<html lang="nb"><head></head><body></body></html>');
+
+                // Act
+                await serveBucketFile('/index.html', originalHtml, config);
+
+                // Assert
+                expect(mockInjectDecoratorServerSideDocument).toHaveBeenCalledWith({
+                    env: 'dev',
+                    document: expect.any(Object),
+                    params: {
+                        simple: false,
+                        chatbot: true,
+                        context: 'samarbeidspartner',
+                        simpleFooter: true,
+                        shareScreen: false,
+                        level: 'Level4',
+                        logoutWarning: true
+                    }
+                });
+            });
+
             it('should serve index.html without injection when dekorator config is not provided', async () => {
                 const originalHtml = Buffer.from('<html lang="nb"><body>original</body></html>');
                 await serveBucketFile('/index.html', originalHtml, undefined);
