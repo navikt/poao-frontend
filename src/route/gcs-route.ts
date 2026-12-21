@@ -249,17 +249,17 @@ export function gcsRoute(config: GcsRouterConfig, dekoratorConfig: DekoratorConf
 
 const injectDekorator = (content: Buffer<ArrayBufferLike>, config: DekoratorConfig): Promise<Buffer<ArrayBufferLike>> => {
     try {
-        const document = new JSDOM(content).window.document
+        const dom = new JSDOM(content)
         // env velger dekoratørtjeneste; de øvrige feltene sendes som dekoratørparametere.
         const { env, ...params } = config
         return injectDecoratorServerSideDocument({
             env,
-            document: document,
+            document: dom.window.document,
             params
         })
-            .then((document) => {
-                return Buffer.from(document.documentElement.outerHTML)
-            })
+            // Serialiser hele dokumentet for å bevare doctype, som outerHTML utelater.
+            // Uten doctype kan nettleseren bruke quirks mode.
+            .then(() => Buffer.from(dom.serialize()))
             .catch((e: any) => {
                 logger.error({
                     message: e,

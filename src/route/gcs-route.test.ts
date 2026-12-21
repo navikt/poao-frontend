@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import { setModiaContext } from '../utils/modiacontextholder/setModiaContext.js';
 import { errorHandlerMiddleware } from '../middleware/error-handler-middleware.js';
 import { logger } from '../utils/logger.js';
+import { JSDOM } from 'jsdom';
 
 // Use vi.hoisted to properly hoist mock variables
 const { mockCacheGet, mockCacheSet, mockBucket } = vi.hoisted(() => {
@@ -50,30 +51,10 @@ vi.mock('@google-cloud/storage', () => {
 
 const { mockInjectDecoratorServerSideDocument } = vi.hoisted(() => {
     return {
-        mockInjectDecoratorServerSideDocument: vi.fn((_config: any) => {
-            return Promise.resolve({
-                documentElement: {
-                    outerHTML: '<html lang="nb"><head></head><body>mocked-with-dekorator</body></html>'
-                }
-            });
+        mockInjectDecoratorServerSideDocument: vi.fn(({ document }: { document: Document }) => {
+            document.body.insertAdjacentHTML('beforeend', '<div>mocked-with-dekorator</div>');
+            return Promise.resolve(document);
         })
-    };
-});
-
-vi.mock('jsdom', () => {
-    return {
-        JSDOM: class {
-            window: any;
-            constructor(_html: any) {
-                this.window = {
-                    document: {
-                        documentElement: {
-                            outerHTML: '<html lang="nb"><head></head><body>mocked-with-dekorator</body></html>'
-                        }
-                    }
-                };
-            }
-        }
     };
 });
 
@@ -726,6 +707,35 @@ describe('gcsRoute', () => {
         }
 
         describe('index.html with dekorator config', () => {
+            it('bevarer doctype og dokumentnoder ved dekoratørinjisering fra GCS', async () => {
+                // Arrange
+                const originalHtml = Buffer.from('<!doctype html><!-- før html --><html lang="nb"><head><meta charset="utf-8"></head><body>original</body></html>');
+
+                // Act
+                await serveBucketFile('/index.html', originalHtml, dekoratorConfig);
+
+                // Assert
+                const sentContent = sendSpy.mock.calls[0][0].toString();
+                expect(sentContent).toContain('<!DOCTYPE html><!-- før html -->');
+                expect(sentContent).toContain('mocked-with-dekorator');
+                expect(new JSDOM(sentContent).window.document.compatMode).toBe('CSS1Compat');
+                expect(mockCacheSet).toHaveBeenCalledWith('index.html', Buffer.from(sentContent));
+            });
+
+            it('legger ikke til doctype når originaldokumentet mangler det', async () => {
+                // Arrange
+                const originalHtml = Buffer.from('<html lang="nb"><head></head><body>original</body></html>');
+
+                // Act
+                await serveBucketFile('/index.html', originalHtml, dekoratorConfig);
+
+                // Assert
+                const sentContent = sendSpy.mock.calls[0][0].toString();
+                expect(sentContent).not.toContain('<!DOCTYPE');
+                expect(sentContent).toContain('mocked-with-dekorator');
+                expect(new JSDOM(sentContent).window.document.compatMode).toBe('BackCompat');
+            });
+
             it('should inject dekorator into index.html when config is provided', async () => {
                 const originalHtml = Buffer.from('<html lang="nb"><body>original</body></html>');
                 await serveBucketFile('/index.html', originalHtml, dekoratorConfig);
@@ -845,29 +855,18 @@ describe('gcsRoute', () => {
         });
 
         describe('Cache behavior with dekorator injection', () => {
-            it('should update cache with decorator-injected HTML when dekorator config is provided', async () => {
+            it('lagrer HTML med både originalt innhold og dekoratør i cache', async () => {
+                // Arrange
                 const originalHtml = Buffer.from('<html lang="nb"><body>original</body></html>');
+
+                // Act
                 await serveBucketFile('/index.html', originalHtml, dekoratorConfig);
 
-                // Verify cache was set
-                expect(mockCacheSet).toHaveBeenCalled();
-
-                // The cache should be updated with INJECTED content, not original
-                const cacheSetCalls = mockCacheSet.mock.calls;
-                expect(cacheSetCalls.length).toBeGreaterThan(0);
-
-                const cachedContent = cacheSetCalls[cacheSetCalls.length - 1][1]; // Get the content that was cached
-                const cachedContentString = cachedContent.toString();
-
-                // IMPORTANT: The cached content should be the INJECTED content
-                expect(cachedContentString).toContain('mocked-with-dekorator');
-                expect(cachedContentString).not.toContain('original'); // Should NOT be the original
-
-                // Verify that the response contains injected content
-                expect(sendSpy).toHaveBeenCalled();
-                const sentBuffer = sendSpy.mock.calls[0][0];
-                const sentContent = sentBuffer.toString();
-                expect(sentContent).toContain('mocked-with-dekorator');
+                // Assert
+                const sentContent = sendSpy.mock.calls[0][0] as Buffer;
+                expect(sentContent.toString()).toContain('original');
+                expect(sentContent.toString()).toContain('mocked-with-dekorator');
+                expect(mockCacheSet).toHaveBeenCalledWith('index.html', sentContent);
             });
 
             it('should serve cached decorator-injected content without re-injecting on subsequent requests', async () => {
