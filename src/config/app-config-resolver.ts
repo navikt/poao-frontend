@@ -116,10 +116,13 @@ export namespace JsonConfig {
     bucketContextPath?: string;
   }
 
-  export interface DekoratorConfig extends Pick<DecoratorParams, "context" | "simpleFooter" | "shareScreen" | "level" | "logoutWarning"> {
+  export interface DekoratorConfig extends Pick<DecoratorParams, "simple" | "chatbot"> {
     env: "prod" | "dev";
-    simple: boolean;
-    chatbot: boolean;
+    context?: DecoratorParams["context"];
+    simpleFooter?: DecoratorParams["simpleFooter"];
+    shareScreen?: DecoratorParams["shareScreen"];
+    level?: DecoratorParams["level"];
+    logoutWarning?: DecoratorParams["logoutWarning"];
   }
 
   export interface ModiaContextHolderConfig {
