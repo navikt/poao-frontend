@@ -250,13 +250,12 @@ export function gcsRoute(config: GcsRouterConfig, dekoratorConfig: DekoratorConf
 const injectDekorator = (content: Buffer<ArrayBufferLike>, config: DekoratorConfig): Promise<Buffer<ArrayBufferLike>> => {
     try {
         const document = new JSDOM(content).window.document
+        // env velger dekoratørtjeneste; de øvrige feltene sendes som dekoratørparametere.
+        const { env, ...params } = config
         return injectDecoratorServerSideDocument({
-            env: config.env,
+            env,
             document: document,
-            params: {
-                simple: config.simple,
-                chatbot: config.chatbot
-            }
+            params
         })
             .then((document) => {
                 return Buffer.from(document.documentElement.outerHTML)

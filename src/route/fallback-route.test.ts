@@ -26,7 +26,16 @@ describe('lokal fallback med dekorator', () => {
         app.use('/app', fallbackRoute({
             ...resolveBaseConfig(undefined),
             fallbackStrategy: FallbackStrategy.SERVE_INDEX_HTML
-        }, { env: 'dev', simple: true, chatbot: false }));
+        }, {
+            env: 'dev',
+            simple: false,
+            chatbot: true,
+            context: 'samarbeidspartner',
+            simpleFooter: true,
+            shareScreen: false,
+            level: 'Level4',
+            logoutWarning: true
+        }));
         app.use(errorHandlerMiddleware());
         server = app.listen(0, '127.0.0.1');
         await once(server, 'listening');
@@ -83,5 +92,29 @@ describe('lokal fallback med dekorator', () => {
         expect(response.status).toBe(200);
         expect(body).toBe(html);
         expect(logger.error).not.toHaveBeenCalled();
+    });
+
+    it('videresender dekoratørparametere ved henting fra lokal fil', async () => {
+        // Arrange
+        vi.mocked(injectDecoratorServerSide).mockResolvedValueOnce('<html lang="nb"></html>');
+
+        // Act
+        const response = await fetch(`${origin}/app/next`, { signal: AbortSignal.timeout(1000) });
+
+        // Assert
+        expect(response.status).toBe(200);
+        expect(injectDecoratorServerSide).toHaveBeenCalledWith({
+            env: 'dev',
+            filePath: expect.stringContaining('index.html'),
+            params: {
+                simple: false,
+                chatbot: true,
+                context: 'samarbeidspartner',
+                simpleFooter: true,
+                shareScreen: false,
+                level: 'Level4',
+                logoutWarning: true
+            }
+        });
     });
 });

@@ -331,20 +331,24 @@ Eksempel:
 ```
 
 ### Dekorator config
-POAO kan serverside injecte html i index.html-files som beskrevet i [doc-en deres](https://github.com/navikt/nav-dekoratoren#eksempel-1).
-Dette støttes kun hvis index.html-filen ligger i podden. Tanken er at dette skal brukes sammen med statiske filer i en bucket (NAV-CDN) ved at alle lenker i index.html går til CDN istedetfor til samme domene.
-Config er hentet fra dekoratoren
-
+POAO kan sette inn [dekoratøren](https://github.com/navikt/nav-dekoratoren#eksempel-1) i `index.html` på serveren. Filen kan ligge i podden eller i en GCS-bucket. På Nais må applikasjonen ha utgående tilgang til `nav-dekoratoren` i namespace `navno`.
 
 ```json
 {
   "dekorator": {
     "env": "dev",
-    "simple": true,
-    "chatbot": false
+    "simple": false,
+    "chatbot": false,
+    "context": "samarbeidspartner",
+    "simpleFooter": true,
+    "shareScreen": false,
+    "level": "Level4",
+    "logoutWarning": true
   }
 }
 ```
+`env` må være `dev` eller `prod`. De øvrige feltene er valgfrie. Hvis `simple` eller `chatbot` utelates, bruker POAO henholdsvis `true` og `false`. For de andre feltene brukes dekoratørens standardverdier. Se [parameterdokumentasjonen](https://github.com/navikt/nav-dekoratoren#parametere).
+
 ### ModiaContextHolderUpdater config
 POAO-frontend kan settes til å sette aktivt fnr i modia-context (POST kall på /context på modiacontextholder) ved henting av index.html hvis url-en inneholder et FNR som første del av pathen, feks `/:fnr/vis/aktivitet/123`. Dette kan kun brukes sammen med GCP config og fallback strategy SERVE_INDEX_HTML. Fnr blir fjernet fra pathen på vei inn til appen fordi MAN SKAL IKKE HA FNR I URLER!
 ```json
