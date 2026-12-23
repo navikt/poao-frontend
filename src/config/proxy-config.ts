@@ -10,6 +10,8 @@ export interface Proxy {
 	toUrl: string;
 	toApp?: ProxyApp;
 	preserveFromPath: boolean; // If true, 'fromPath' will be prepended to the request path before sending to 'toUrl'
+	/** Hindrer at mottakeren får proxyens Wonderwall-sesjonscookie. Andre cookies og OBO-tokenet beholdes. Standard er false. */
+	stripWonderwallSessionCookie?: boolean;
 }
 
 export interface ProxyApp {
@@ -56,6 +58,7 @@ const toPartialProxy = (proxy: JsonConfig.Proxy): Partial<Proxy> => {
 		fromPath: proxy.fromPath,
 		toUrl: proxy.toUrl,
 		preserveFromPath: proxy.preserveFromPath,
+		stripWonderwallSessionCookie: proxy.stripWonderwallSessionCookie,
 		toApp: toApp
 	};
 
@@ -81,6 +84,10 @@ const validateProxy = (proxy: Partial<Proxy>): Proxy => {
 
 	if (!proxy.toUrl) {
 		throw new Error(`The field 'toUrl' is missing from`);
+	}
+
+	if (proxy.stripWonderwallSessionCookie !== undefined && typeof proxy.stripWonderwallSessionCookie !== 'boolean') {
+		throw new Error("The field 'stripWonderwallSessionCookie' must be a boolean");
 	}
 
 	if (proxy.toApp) {
