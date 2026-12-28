@@ -22,7 +22,7 @@
   "homepage": "https://github.com/navikt/poao-frontend#readme",
   "packageManager": "pnpm@12.29.0",
   "dependencies": {
-    "@google-cloud/storage": "9.0.0",
+    "@google-cloud/storage": "9.1.0",
     "@navikt/nav-dekoratoren-moduler": "5.0.0",
     "@navikt/oasis": "^4.2.3",
     "compression": "1.8.2",
@@ -46,9 +46,9 @@
     "@types/node": "26.6.11",
     "@vitest/coverage-v8": "^5.1.2",
     "dotenv-cli": "11.1.0",
-    "oxfmt": "^0.82.0",
+    "oxfmt": "^0.83.0",
     "ts-node": "10.9.2",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   }
 }
