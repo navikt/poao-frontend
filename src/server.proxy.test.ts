@@ -6,7 +6,7 @@ import { oboMiddleware } from "./middleware/obo-middleware.js";
 import { LoginProviderType, OboProviderType } from "./config/auth-config.js";
 import type { OboTokenStore } from "./utils/auth/tokenStore/token-store.js";
 import { routeUrl } from "./utils/utils.js";
-import type { Proxy } from "./config/proxy-config.js";
+import { resolveProxyConfig, type Proxy } from "./config/proxy-config.js";
 import { CONSUMER_ID } from "./middleware/tracingMiddleware.js";
 
 vi.mock("./utils/logger.js", () => ({
@@ -94,7 +94,6 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
     // =========================================================================
 
     describe("no auth | contextPath=/ | preserveFromPath=false", () => {
-        let proxyServer: http.Server;
         let proxyPort: number;
 
         beforeAll(async () => {
@@ -102,12 +101,9 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
             const app = express();
             const proxyFrom = routeUrl({ path: proxy.fromPath, contextPath: "/" });
             app.use(proxyFrom, proxyMiddleware(proxyFrom, proxy));
-            ({ server: proxyServer, port: proxyPort } = await startServer(app));
-        });
-
-        afterAll(() => stopServer(proxyServer));
-        beforeEach(() => {
-            capturedRequests = [];
+            const { server, port } = await startServer(app);
+            proxyPort = port;
+            return () => stopServer(server);
         });
 
         it("forwards the request to the target", async () => {
@@ -135,7 +131,6 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
     });
 
     describe("no auth | contextPath=/ | preserveFromPath=true", () => {
-        let proxyServer: http.Server;
         let proxyPort: number;
 
         beforeAll(async () => {
@@ -143,12 +138,9 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
             const app = express();
             const proxyFrom = routeUrl({ path: proxy.fromPath, contextPath: "/" });
             app.use(proxyFrom, proxyMiddleware(proxyFrom, proxy));
-            ({ server: proxyServer, port: proxyPort } = await startServer(app));
-        });
-
-        afterAll(() => stopServer(proxyServer));
-        beforeEach(() => {
-            capturedRequests = [];
+            const { server, port } = await startServer(app);
+            proxyPort = port;
+            return () => stopServer(server);
         });
 
         it("forwards the request to the target", async () => {
@@ -164,7 +156,6 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
     });
 
     describe("no auth | contextPath=/my-app | preserveFromPath=false", () => {
-        let proxyServer: http.Server;
         let proxyPort: number;
 
         beforeAll(async () => {
@@ -172,12 +163,9 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
             const app = express();
             const proxyFrom = routeUrl({ path: proxy.fromPath, contextPath: "/my-app" });
             app.use(proxyFrom, proxyMiddleware(proxyFrom, proxy));
-            ({ server: proxyServer, port: proxyPort } = await startServer(app));
-        });
-
-        afterAll(() => stopServer(proxyServer));
-        beforeEach(() => {
-            capturedRequests = [];
+            const { server, port } = await startServer(app);
+            proxyPort = port;
+            return () => stopServer(server);
         });
 
         it("forwards the request to the target", async () => {
@@ -193,7 +181,6 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
     });
 
     describe("no auth | contextPath=/my-app | preserveFromPath=true", () => {
-        let proxyServer: http.Server;
         let proxyPort: number;
 
         beforeAll(async () => {
@@ -201,12 +188,9 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
             const app = express();
             const proxyFrom = routeUrl({ path: proxy.fromPath, contextPath: "/my-app" });
             app.use(proxyFrom, proxyMiddleware(proxyFrom, proxy));
-            ({ server: proxyServer, port: proxyPort } = await startServer(app));
-        });
-
-        afterAll(() => stopServer(proxyServer));
-        beforeEach(() => {
-            capturedRequests = [];
+            const { server, port } = await startServer(app);
+            proxyPort = port;
+            return () => stopServer(server);
         });
 
         it("forwards the request to the target", async () => {
@@ -225,8 +209,40 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
     // With auth (oboMiddleware + proxyMiddleware)
     // =========================================================================
 
+    it.each([
+        {
+            strip: true,
+            cookie: "ui=compact; io.nais.wonderwall.session=example; io.nais.wonderwall.session=duplicate; io.nais.wonderwall.session.other=keep",
+            expected: "ui=compact; io.nais.wonderwall.session.other=keep",
+        },
+        { strip: true, cookie: "io.nais.wonderwall.session=example", expected: undefined },
+        { strip: undefined, cookie: "io.nais.wonderwall.session=example", expected: "io.nais.wonderwall.session=example" },
+    ])("videresender Cookie som forventet med stripWonderwallSessionCookie=$strip og beholder OBO-tokenet", async ({ strip, cookie, expected }) => {
+        const [proxy] = resolveProxyConfig([{ ...buildProxy(targetPort), stripWonderwallSessionCookie: strip }]).proxies;
+        const app = express();
+        app.use(proxy.fromPath, oboMiddleware({
+            authConfig: azureAuthConfig,
+            proxy,
+            oboTokenStore: buildOboTokenStore(),
+        }), proxyMiddleware(proxy.fromPath, proxy));
+        const { server, port } = await startServer(app);
+
+        try {
+            const response = await fetch(`http://127.0.0.1:${port}/api/data`, {
+                method: "POST",
+                headers: { Cookie: cookie, Authorization: ["Bearer", "frontend-test-token"].join(" ") },
+            });
+
+            expect(response.status).toBe(200);
+            expect(capturedRequests).toHaveLength(1);
+            expect(capturedRequests[0].headers.cookie).toBe(expected);
+            expect(capturedRequests[0].headers.authorization).toBe(["Bearer", "cached-obo-token"].join(" "));
+        } finally {
+            await stopServer(server);
+        }
+    });
+
     describe("with auth | contextPath=/ | preserveFromPath=false", () => {
-        let proxyServer: http.Server;
         let proxyPort: number;
 
         beforeAll(async () => {
@@ -242,12 +258,9 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
                 }),
                 proxyMiddleware(proxyFrom, proxy),
             );
-            ({ server: proxyServer, port: proxyPort } = await startServer(app));
-        });
-
-        afterAll(() => stopServer(proxyServer));
-        beforeEach(() => {
-            capturedRequests = [];
+            const { server, port } = await startServer(app);
+            proxyPort = port;
+            return () => stopServer(server);
         });
 
         it("forwards the request when a valid Bearer token is provided", async () => {
@@ -280,7 +293,6 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
     });
 
     describe("with auth | contextPath=/ | preserveFromPath=true", () => {
-        let proxyServer: http.Server;
         let proxyPort: number;
 
         beforeAll(async () => {
@@ -296,12 +308,9 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
                 }),
                 proxyMiddleware(proxyFrom, proxy),
             );
-            ({ server: proxyServer, port: proxyPort } = await startServer(app));
-        });
-
-        afterAll(() => stopServer(proxyServer));
-        beforeEach(() => {
-            capturedRequests = [];
+            const { server, port } = await startServer(app);
+            proxyPort = port;
+            return () => stopServer(server);
         });
 
         it("forwards the request when a valid Bearer token is provided", async () => {
@@ -327,7 +336,6 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
     });
 
     describe("with auth | contextPath=/my-app | preserveFromPath=false", () => {
-        let proxyServer: http.Server;
         let proxyPort: number;
 
         beforeAll(async () => {
@@ -343,12 +351,9 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
                 }),
                 proxyMiddleware(proxyFrom, proxy),
             );
-            ({ server: proxyServer, port: proxyPort } = await startServer(app));
-        });
-
-        afterAll(() => stopServer(proxyServer));
-        beforeEach(() => {
-            capturedRequests = [];
+            const { server, port } = await startServer(app);
+            proxyPort = port;
+            return () => stopServer(server);
         });
 
         it("forwards the request when a valid Bearer token is provided", async () => {
@@ -374,7 +379,6 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
     });
 
     describe("with auth | contextPath=/my-app | preserveFromPath=true", () => {
-        let proxyServer: http.Server;
         let proxyPort: number;
 
         beforeAll(async () => {
@@ -390,12 +394,9 @@ describe("proxy forwarding (server.ts proxy setup)", () => {
                 }),
                 proxyMiddleware(proxyFrom, proxy),
             );
-            ({ server: proxyServer, port: proxyPort } = await startServer(app));
-        });
-
-        afterAll(() => stopServer(proxyServer));
-        beforeEach(() => {
-            capturedRequests = [];
+            const { server, port } = await startServer(app);
+            proxyPort = port;
+            return () => stopServer(server);
         });
 
         it("forwards the request when a valid Bearer token is provided", async () => {

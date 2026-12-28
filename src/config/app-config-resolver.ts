@@ -147,6 +147,7 @@ export namespace JsonConfig {
     fromPath?: string;
     toUrl?: string;
     preserveFromPath?: boolean;
+    stripWonderwallSessionCookie?: boolean;
     toApp?: {
       name?: string;
       namespace?: string;
